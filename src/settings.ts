@@ -32,7 +32,7 @@ export const DEFAULT_SETTINGS: Settings = {
   autoFire: false,
 };
 
-const store = createSettings<Settings>('ygg-warhawk-settings-v1', DEFAULT_SETTINGS);
+const store = createSettings<Settings>('ygg-webhawk-settings-v1', DEFAULT_SETTINGS);
 
 /** The live settings object (shared by every caller). */
 export function loadSettings(): Settings {

@@ -1,4 +1,4 @@
-name: warhawk (GitHub Pages)
+name: webhawk (GitHub Pages)
 
 on:
   push:
@@ -20,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          path: ygg-games/warhawk
+          path: ygg-games/webhawk
       - uses: actions/checkout@v4
         with:
           repository: mozabes/ygg-engine
@@ -33,12 +33,12 @@ jobs:
         working-directory: ygg-engine
         run: npm ci && npm run build
       - name: Build game
-        working-directory: ygg-games/warhawk
-        run: npm ci && npx vite build --base /warhawk/
+        working-directory: ygg-games/webhawk
+        run: npm ci && npx vite build --base /webhawk/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: ygg-games/warhawk/dist
+          path: ygg-games/webhawk/dist
 
   deploy:
     needs: build

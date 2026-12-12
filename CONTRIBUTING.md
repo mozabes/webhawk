@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for your interest in `warhawk`!
+Thanks for your interest in `webhawk`!
 
 This is a personal project I build for myself. It scratches my own itches, follows my own opinions, and ships on my own timeline — which is to say, whenever I feel like it.
 

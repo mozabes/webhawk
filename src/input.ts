@@ -1,4 +1,4 @@
-// Warhawk's control mapping over the engine's device layer (ygg-engine/input):
+// Webhawk's control mapping over the engine's device layer (ygg-engine/input):
 // one semantic `Controls` snapshot per frame, plus menu navigation edges. Game
 // code never looks at key codes or button indices.
 //

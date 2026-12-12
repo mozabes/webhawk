@@ -45,8 +45,8 @@ export interface Renderer {
 export async function createRenderer(gpu: GPU): Promise<Renderer> {
   const { device, context, format, canvas } = gpu;
 
-  const sceneModule = await compileShader(device, sceneSource, 'scene.wgsl', 'warhawk');
-  const postModule = await compileShader(device, FULLSCREEN_VS + TONEMAP + postSource, 'post.wgsl', 'warhawk');
+  const sceneModule = await compileShader(device, sceneSource, 'scene.wgsl', 'webhawk');
+  const postModule = await compileShader(device, FULLSCREEN_VS + TONEMAP + postSource, 'post.wgsl', 'webhawk');
 
   const HDR_FORMAT: GPUTextureFormat = 'rgba16float';
 

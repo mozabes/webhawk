@@ -125,7 +125,7 @@ export function createMenu(root: HTMLElement, settings: Settings, hooks: MenuHoo
       ? 'Ⓐ select · ◀▶ change · Ⓑ / Start resume'
       : 'click or ↑↓ + Enter · ←→ change · Esc resume';
     root.innerHTML = `<div class="card">
-      <h1>WARHAWK</h1>
+      <h1>WEBHAWK</h1>
       <div class="sub">ygg-games · raymarched air combat · ${mode === 'title' ? 'rough draft' : 'paused'}</div>
       ${padLine}
       <div class="cols">
@@ -181,7 +181,7 @@ export function createMenu(root: HTMLElement, settings: Settings, hooks: MenuHoo
     error(msg) {
       open = true;
       root.classList.remove('hidden');
-      root.innerHTML = `<div class="card"><h1>WARHAWK</h1><div class="err">${escapeHtml(msg)}</div>` +
+      root.innerHTML = `<div class="card"><h1>WEBHAWK</h1><div class="err">${escapeHtml(msg)}</div>` +
         `<div class="sub" style="margin-top:12px">Needs WebGPU (Chrome / Edge).</div></div>`;
     },
   };

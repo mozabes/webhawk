@@ -1,5 +1,5 @@
 // ─────────────────────────────────────────────────────────────────────────────
-// Warhawk scene: heightfield terrain + water + sky, SDF aircraft (bounded
+// Webhawk scene: heightfield terrain + water + sky, SDF aircraft (bounded
 // per-entity marches), analytic glows for projectiles / exhaust, volumetric-ish
 // explosions. Everything is raymarched or analytic — no meshes.
 //

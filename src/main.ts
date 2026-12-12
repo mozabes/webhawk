@@ -55,7 +55,7 @@ async function main() {
 
   let gpu;
   try { gpu = await initWebGPU(canvas); } catch (e) { fail(e); return; }
-  watchDevice(gpu, 'warhawk', (info) => fail(new Error(`GPU device lost (${info.reason}): ${info.message}`)));
+  watchDevice(gpu, 'webhawk', (info) => fail(new Error(`GPU device lost (${info.reason}): ${info.message}`)));
   let renderer;
   try { renderer = await createRenderer(gpu); } catch (e) { fail(e); return; }
   const loop = createLoop();
@@ -418,7 +418,7 @@ async function main() {
     }
 
     lastElapsed = elapsed;
-    // headless (puppeteer) can't present to the canvas; frames are pulled via __warhawk.capture()
+    // headless (puppeteer) can't present to the canvas; frames are pulled via __webhawk.capture()
     if (!headless) renderer.render(elapsed, camera.state, SUN, { damage: damageFlash, boost: boostActive ? 1 : 0 });
 
     // ─── HUD ─────────────────────────────────────────────────────────────
@@ -454,7 +454,7 @@ async function main() {
   });
 
   // debug handle
-  exposeDebug('__warhawk', {
+  exposeDebug('__webhawk', {
     get player() { return player; }, get pilots() { return pilots; }, renderer, combat, settings, menu,
     unpause: () => hooks.resume(false),
     aimDir: () => aimDir(player), dirFromAngles, FLIGHT,
