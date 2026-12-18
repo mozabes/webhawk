@@ -38,4 +38,4 @@ Resolution: auto by default; `[` / `]` adjust, `\` returns to auto, `?scale=0.5`
 for collision (keep the two in sync). `src/aircraft.ts`, `src/ai.ts`, `src/combat.ts` sim;
 `src/input.ts`, `src/menu.ts`, `src/settings.ts` input and options. See `../CLAUDE.md`.
 
-Live: https://mozabes.github.io/webhawk/ (GitHub Pages, deployed by `.github/workflows/pages.yml`).
+Live: https://webhawk.mikeobrien.io/ (GitHub Pages, deployed by `.github/workflows/pages.yml`).
