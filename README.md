@@ -4,8 +4,6 @@ Arcade air combat, rough draft but playable: waves of AI jets over a raymarched 
 VTOL hover and jet modes, cannons, lock-on missiles, flares, barrel rolls, afterburner,
 radar/HUD. Chrome/Edge only (WebGPU).
 
-Lives at `~/Yggdrasil/Projects/ygg-games/webhawk`, public repo [mozabes/webhawk](https://github.com/mozabes/webhawk).
-
 Runs on [ygg-engine](../../ygg-engine) (`file:../../ygg-engine`): clone it beside `ygg-games/`
 and `npm run build` it first.
 
@@ -38,4 +36,4 @@ Resolution: auto by default; `[` / `]` adjust, `\` returns to auto, `?scale=0.5`
 for collision (keep the two in sync). `src/aircraft.ts`, `src/ai.ts`, `src/combat.ts` sim;
 `src/input.ts`, `src/menu.ts`, `src/settings.ts` input and options. See `../CLAUDE.md`.
 
-Live: https://webhawk.mikeobrien.io/ (GitHub Pages, deployed by `.github/workflows/pages.yml`).
+Live: https://mikeobrien.io/webhawk/ (GitHub Pages, deployed by `.github/workflows/pages.yml`).
