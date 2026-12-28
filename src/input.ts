@@ -1,146 +1,56 @@
-// Webhawk's control mapping over the engine's device layer (ygg-engine/input):
-// one semantic `Controls` snapshot per frame, plus menu navigation edges. Game
-// code never looks at key codes or button indices.
-//
-// Gamepad layout (standard mapping):
-//   LS  jet: fly (bank-turn / pitch)    hover: move
-//   RS  jet: X rudder, Y throttle       hover: look / aim
-//   RT  cannons (analog, >25%)          LT  jet: air brake
-//   RB  missile                         LB  flares
-//   A   jet: afterburner  hover: rise   B   hover: descend
-//   X   barrel roll toward LS side      Y   hover ⇄ jet
-//   Start  pause menu                   D-pad / LS  menu navigation
+// Gamepad first. Turns devices into what the hawk understands; nothing else knows about buttons.
+//   LS fly    RT gas    RB boost    LT brake and hover    LB dodge roll
+//   A fire    X feather    Y nova    B look back    RS back to flip, sideways to roll    Start menu
+import { PAD, createInput as createRaw, shapeStick } from 'ygg-engine/input';
+import type { FlyInput } from './hawk.js';
+import { clamp, damp } from './math.js';
 
-import { PAD, createInput as createRawInput, shapeStick, type InputDevice } from 'ygg-engine/input';
-import { clamp } from './math.js';
+export interface Controls { fly: FlyInput; lookBack: boolean; pause: boolean }
 
-export type Device = 'mouse' | 'gamepad';
-
-export interface Controls {
-  /** Mouse movement this frame in px (pointer-locked only). */
-  mouseDX: number;
-  mouseDY: number;
-  /** Shaped analog sticks, -1..1, up = +Y. */
-  moveX: number;
-  moveY: number;
-  lookX: number;
-  lookY: number;
-  /** Keyboard digital axes, -1..1 */
-  keyForward: number;
-  keyStrafe: number;
-  lift: number;
-  /** Gamepad-only analog throttle (RS Y in jet). */
-  fireAmount: number;
-  brake: number;
-  fire: boolean;
-  missile: boolean;    // edge
-  flares: boolean;     // edge
-  toggleMode: boolean; // edge
-  rollLeft: boolean;   // edge
-  rollRight: boolean;  // edge
-  boost: boolean;      // held
-  boostPressed: boolean; // edge
-  pause: boolean;      // edge (Start / Esc handled via pointer lock)
-}
-
-export interface MenuNav {
-  up: boolean;
-  down: boolean;
-  left: boolean;
-  right: boolean;
-  confirm: boolean;
-  back: boolean;
-  start: boolean;
-}
-
-export interface Input {
-  readonly locked: boolean;
-  /** Last device the player touched. */
-  readonly device: Device;
-  readonly gamepadConnected: boolean;
-  readonly gamepadName: string;
-  /** Call once per frame before poll()/menu(). */
-  update(dt: number): void;
-  poll(): Controls;
-  menu(): MenuNav;
-  onKey(code: string, fn: () => void): void;
-  onDeviceChange(fn: (d: Device) => void): void;
-  onGamepad(fn: (connected: boolean, name: string) => void): void;
-  rumble(strong: number, weak: number, ms: number): void;
-  vibration: boolean;
-}
-
-const STICK_DEAD = 0.14;
-
-export function createInput(canvas: HTMLCanvasElement): Input {
-  const raw = createRawInput({ target: canvas, navDelay: 0.4, navRate: 0.12, navThreshold: 0.6, navKeys: false });
-  const asDevice = (d: InputDevice): Device => (d === 'gamepad' ? 'gamepad' : 'mouse');
-  const k = (...c: string[]) => raw.held(...c);
-  const p = (...c: string[]) => raw.pressed(...c);
-  const b = (i: number) => raw.button(i);
-  const e = (i: number) => raw.buttonPressed(i);
-  // Mouse buttons only count while the pointer is captured (the first click just captures it).
-  const lmb = () => raw.locked && raw.mouseHeld(0);
-  const takeRmb = () => raw.locked && raw.takeClick(2);
-  // Presses not consumed this frame are dropped, as are clicks made while uncaptured.
-  const endFrame = () => { raw.clearPresses(); };
-
-  const input: Input = {
-    get vibration() { return raw.vibration; },
-    set vibration(v) { raw.vibration = v; },
-    get locked() { return raw.locked; },
-    get device() { return asDevice(raw.device); },
-    get gamepadConnected() { return raw.gamepadConnected; },
-    get gamepadName() { return raw.gamepadName; },
-    onKey: (code, fn) => raw.onKey(code, fn),
-    onDeviceChange: (fn) => raw.onDeviceChange((d) => fn(asDevice(d))),
-    onGamepad: (fn) => raw.onGamepad(fn),
-    update: (dt) => raw.update(dt),
-
-    poll(): Controls {
-      const [mdx, mdy] = raw.takeMouseDelta();
-      const [mx, my] = shapeStick(...raw.stick('left'), { dead: STICK_DEAD, curve: 1.25 });
-      const [lx, ly] = shapeStick(...raw.stick('right'), { dead: STICK_DEAD, curve: 1.7 });
-      const lt = raw.trigger('left'), rt = raw.trigger('right');
+export function createInput(canvas: HTMLElement) {
+  const raw = createRaw({ target: canvas, navDelay: 0.35, navRate: 0.13, navThreshold: 0.5 });
+  const b = (i: number) => raw.button(i), e = (i: number) => raw.buttonPressed(i);
+  const mouse: [number, number] = [0, 0]; let ready = true;
+  return {
+    raw,
+    get pad() { return raw.device === 'gamepad'; },
+    get mouse() { return mouse; },
+    poll(dt: number, o: { invert: boolean; stick: number }): Controls {
+      const flip = o.invert ? -1 : 1, gain = 0.7 + o.stick * 0.06;
+      const [sx, sy] = shapeStick(...raw.stick('left'), { dead: 0.12, outer: 0.95, curve: 1.45 }), [rx, ry] = shapeStick(...raw.stick('right'), { dead: 0.16, outer: 0.95, curve: 1 });
+      // tricks are a flick of the right stick; it has to come back to the middle before the next one
+      const flick = ready && Math.hypot(rx, ry) > 0.65, wide = Math.abs(rx) > Math.abs(ry), over = flick && !wide && ry < 0;
+      if (flick) ready = false; else if (Math.hypot(rx, ry) < 0.3) ready = true;
+      // the mouse moves a stick that drifts back to the middle
+      const [mx, my] = raw.takeMouseDelta(), back = 1 - damp(1.4, dt);
+      mouse[0] = clamp((mouse[0] + mx * 0.0026) * back, -1, 1); mouse[1] = clamp((mouse[1] - my * 0.0026) * back, -1, 1);
+      const x = sx + mouse[0] + (raw.held('KeyD', 'ArrowRight') ? 1 : 0) - (raw.held('KeyA', 'ArrowLeft') ? 1 : 0), y = (sy + mouse[1]) * flip + (raw.held('ArrowUp') ? 1 : 0) * flip - (raw.held('ArrowDown') ? 1 : 0) * flip;
+      const click = raw.locked && raw.takeClick(2), roll = e(PAD.LB) ? (sx < -0.1 ? -1 : 1) : raw.pressed('KeyQ') ? -1 : raw.pressed('KeyE') ? 1 : flick && wide ? (rx < 0 ? -1 : 1) : 0;
       const c: Controls = {
-        mouseDX: mdx, mouseDY: mdy,
-        moveX: mx, moveY: my, lookX: lx, lookY: ly,
-        keyForward: (k('KeyW') ? 1 : 0) - (k('KeyS') ? 1 : 0),
-        keyStrafe: (k('KeyD') ? 1 : 0) - (k('KeyA') ? 1 : 0),
-        lift: clamp((k('Space') ? 1 : 0) - (k('ControlLeft') || k('KeyC') ? 1 : 0) + (b(PAD.A) ? 1 : 0) - (b(PAD.B) ? 1 : 0), -1, 1),
-        fireAmount: rt,
-        brake: lt,
-        fire: lmb() || rt > 0.25,
-        missile: takeRmb() || p('KeyR') || e(PAD.RB),
-        flares: p('KeyX') || e(PAD.LB),
-        toggleMode: p('KeyF') || e(PAD.Y),
-        rollLeft: p('KeyQ') || (e(PAD.X) && mx < -0.2),
-        rollRight: p('KeyE') || (e(PAD.X) && mx >= -0.2),
-        boost: k('ShiftLeft', 'ShiftRight') || b(PAD.A),
-        boostPressed: p('ShiftLeft', 'ShiftRight') || e(PAD.A),
-        pause: e(PAD.Start),
+        fly: {
+          x: clamp(x * gain, -1, 1), y: clamp(y * gain, -1, 1), roll, flip: over || raw.pressed('KeyX'),
+          gas: Math.max(raw.trigger('right'), raw.held('KeyW') ? 1 : 0), brake: Math.max(raw.trigger('left'), raw.held('KeyS') ? 1 : 0), boost: b(PAD.RB) || raw.held('ShiftLeft', 'ShiftRight'),
+          fire: b(PAD.A) || raw.held('Space') || (raw.locked && raw.mouseHeld(0)), seek: e(PAD.X) || raw.pressed('KeyR') || click, nova: e(PAD.Y) || raw.pressed('KeyF'),
+        },
+        lookBack: b(PAD.B) || raw.held('KeyC'), pause: e(PAD.Start) || raw.pressed('Escape', 'KeyP'),
       };
-      endFrame();
-      return c;
+      raw.clearPresses(); return c;
     },
-
-    menu(): MenuNav {
-      const d = raw.nav();
-      const nav: MenuNav = {
-        up: d === 'up' || p('ArrowUp', 'KeyW'),
-        down: d === 'down' || p('ArrowDown', 'KeyS'),
-        left: d === 'left' || p('ArrowLeft', 'KeyA'),
-        right: d === 'right' || p('ArrowRight', 'KeyD'),
-        confirm: e(PAD.A) || p('Enter', 'Space'),
-        back: e(PAD.B) || p('Backspace'),
-        start: e(PAD.Start),
-      };
-      raw.takeMouseDelta();
-      endFrame();
-      return nav;
-    },
-
-    rumble: (strong, weak, ms) => raw.rumble(strong, weak, ms),
   };
-  return input;
 }
+export type Input = ReturnType<typeof createInput>;
+
+/** What each control does, for the menu: gamepad, keyboard and mouse, what. */
+export const CONTROLS: [string, string, string][] = [
+  ['Left stick', 'Mouse, or A and D', 'Fly'],
+  ['RT', 'W', 'Gas'],
+  ['RB', 'Shift', 'Boost'],
+  ['LT', 'S', 'Brake, and hover if you hold it'],
+  ['A', 'Space, or left click', 'Fire'],
+  ['X', 'R, or right click', 'Seeking feather'],
+  ['Y', 'F', 'Nova'],
+  ['Right stick back', 'X', 'Backflip'],
+  ['Right stick sideways, or LB', 'Q and E', 'Dodge roll'],
+  ['B', 'C', 'Look back'],
+  ['Start', 'Esc', 'Menu'],
+];

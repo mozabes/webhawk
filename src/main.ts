@@ -1,470 +1,152 @@
-import { fitCanvas, initWebGPU, pixelsToDataURL, watchDevice } from 'ygg-engine/gpu';
-import { createEventBus } from 'ygg-engine/events';
+// Ties it together: the loop, the screens, and what every happening looks, sounds, and feels like.
+import '@fontsource-variable/grenze-gotisch';
+import '@fontsource/alegreya-sans/500.css';
+import '@fontsource/alegreya-sans/700.css';
+import './style.css';
+import * as T from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { exposeDebug, isHeadless } from 'ygg-engine/headless';
-import { createLoop } from 'ygg-engine/loop';
 import { createDynamicResolution, scaleFromQuery } from 'ygg-engine/resolution';
-import {
-  type Aircraft, FLIGHT, aimDir, createAircraft, emptyInput, setMode, startBarrelRoll, stepFlight,
-} from './aircraft.js';
-import { type Pilot, createPilot, updatePilot } from './ai.js';
-import { createChaseCamera } from './camera.js';
-import { Combat, type CombatEvents, ProjKind, WEAPONS, findLockCandidate } from './combat.js';
-import { type HudState, drawHud } from './hud.js';
-import { type Device, createInput } from './input.js';
-import {
-  type Vec3, clamp, damp, dirFromAngles, dist, dot, madd, norm, rand, sub, wrapAngle,
-} from './math.js';
-import { createMenu } from './menu.js';
-import { createRenderer, pushCraft, pushExplosion, pushProjectile } from './renderer.js';
-import { loadSettings } from './settings.js';
-import { TERRAIN, terrainHeight } from './terrain.js';
+import { sound } from './audio.js';
+import { Chase } from './camera.js';
+import { type Foe, FOES } from './foes.js';
+import { Fx } from './fx.js';
+import { Game } from './game.js';
+import { dodging, noInput } from './hawk.js';
+import { createInput } from './input.js';
+import { type Vec3, clamp, clamp01, dist, len, lerp, madd } from './math.js';
+import { HawkModel, dropFoe, foeModel, poseFoe, poseRelic, relicModel, ringModel } from './models.js';
+import { POWERS } from './powers.js';
+import { store } from './settings.js';
+import { U } from './shade.js';
+import { type Choice, hud, menu, say } from './ui.js';
+import { World } from './world.js';
 
-const canvas = document.getElementById('canvas') as HTMLCanvasElement;
-const hudCanvas = document.getElementById('hud') as HTMLCanvasElement;
-const overlay = document.getElementById('overlay') as HTMLDivElement;
-const hud = hudCanvas.getContext('2d')!;
+const S = store.value, canvas = document.getElementById('view') as HTMLCanvasElement, input = createInput(canvas), game = new Game(S.fierce, S.aimAssist);
+const renderer = new T.WebGLRenderer({ canvas, powerPreference: 'high-performance', preserveDrawingBuffer: isHeadless() });
+renderer.shadowMap.enabled = true; renderer.shadowMap.type = T.PCFShadowMap;
+const world = new World(), fx = new Fx(world.scene), hawk = new HawkModel(), chase = new Chase(); world.scene.add(hawk.root);
+const target = new T.WebGLRenderTarget(4, 4, { type: T.HalfFloatType, samples: 4 }), composer = new EffectComposer(renderer, target), bloom = new UnrealBloomPass(new T.Vector2(4, 4), 0.26, 0.35, 1.05);
+composer.addPass(new RenderPass(world.scene, chase.cam)); composer.addPass(bloom); composer.addPass(new OutputPass());
 
-const resize = fitCanvas(canvas, { maxDpr: 1.5, also: [hudCanvas] });
-resize();
-window.addEventListener('resize', resize);
-
-/** Aim-assist strength per setting level. */
-const ASSIST = [0, 0.6, 1] as const;
-const MOUSE_RAD_PER_PX = 0.0022;
-
-async function main() {
-  const settings = loadSettings();
-  const events = createEventBus();
-  const input = createInput(canvas);
-  input.vibration = settings.vibration;
-
-  // ─── Menu (built before GPU init so errors have somewhere to go) ──────────
-  let paused = true;
-  let started = false;
-  const hooks = {
-    resume: (_byMouse: boolean) => {},
-    restart: () => {},
-    settingsChanged: () => { input.vibration = settings.vibration; },
-  };
-  const menu = createMenu(overlay, settings, {
-    resume: (m) => hooks.resume(m),
-    restart: () => hooks.restart(),
-    settingsChanged: () => hooks.settingsChanged(),
-  });
-  const fail = (err: unknown) => { console.error(err); menu.error(String((err as Error)?.message ?? err)); };
-
-  let gpu;
-  try { gpu = await initWebGPU(canvas); } catch (e) { fail(e); return; }
-  watchDevice(gpu, 'webhawk', (info) => fail(new Error(`GPU device lost (${info.reason}): ${info.message}`)));
-  let renderer;
-  try { renderer = await createRenderer(gpu); } catch (e) { fail(e); return; }
-  const loop = createLoop();
-  const camera = createChaseCamera();
-  const combat = new Combat(events);
-
-  const SUN: Vec3 = norm([0.55, 0.42, 0.35]);
-  const SPAWN: Vec3 = [0, TERRAIN.baseHeight + 1.6, -40];
-
-  // ─── World state ───────────────────────────────────────────────────────
-  let player = createAircraft(0, SPAWN, 0, 'hover');
-  let pilots: Pilot[] = [];
-  let wave = 0;
-  let waveTimer = 3;
-  let score = 0;
-  let deaths = 0;
-  let respawnIn = 0;
-  let lockTarget: Aircraft | null = null;
-  let lockTimer = 0;
-  let damageFlash = 0;
-  let boostLatched = false;
-  let playTime = 0;
-  let missileWarnPulse = 0;
-  const stick: [number, number] = [0, 0];
-  const messages: HudState['messages'] = [];
-  const headless = isHeadless();
-  let lastElapsed = 0;
-  // Dynamic resolution; `?scale=` pins it, [ / ] adjust by hand, \ returns to auto.
-  const res = createDynamicResolution({ scale: renderer.renderScale, min: 0.3, max: 0.85 });
-  const pinned = scaleFromQuery(0.05, 1, 0.5);
-  if (pinned !== null) res.pin(pinned);
-
-  const say = (text: string, color = 'rgba(150,230,255,0.95)', ttl = 2.5) => {
-    messages.push({ text, ttl, color });
-    if (messages.length > 4) messages.shift();
-  };
-  const isPlayer = (a: Aircraft) => a === player;
-
-  camera.snap(player);
-
-  // ─── Pause / resume ──────────────────────────────────────────────────────
-  const requestLock = () => {
-    try {
-      const r = canvas.requestPointerLock() as unknown as Promise<void> | undefined;
-      r?.catch?.(() => {});
-    } catch { /* not allowed without a gesture; user can click the canvas */ }
-  };
-  const pause = () => {
-    if (paused) return;
-    paused = true;
-    document.body.classList.remove('playing');
-    if (input.locked) document.exitPointerLock();
-    menu.show('pause');
-  };
-  hooks.resume = (byMouse) => {
-    paused = false;
-    if (!started) { started = true; }
-    menu.hide();
-    document.body.classList.add('playing');
-    // pointer lock needs a user gesture: a mouse click on the menu counts,
-    // a gamepad button doesn't (and isn't needed).
-    if (byMouse) requestLock();
-    else if (input.device === 'mouse') say('CLICK TO CAPTURE MOUSE', 'rgba(150,230,255,0.95)', 3);
-  };
-  hooks.restart = () => {
-    wave = 0; waveTimer = 3; score = 0; deaths = 0;
-    pilots = [];
-    combat.projectiles = [];
-    combat.explosions = [];
-    messages.length = 0;
-    respawn();
-    hooks.resume(false);
-  };
-
-  canvas.addEventListener('click', () => { if (!paused && !input.locked) requestLock(); });
-  document.addEventListener('pointerlockchange', () => {
-    // Esc releases the lock (browser-owned) → open the pause menu
-    if (!input.locked && !paused) pause();
-  });
-  window.addEventListener('keydown', (e) => { if (e.code === 'Escape' && !paused && !input.locked) pause(); });
-  document.addEventListener('visibilitychange', () => { if (document.hidden) pause(); });
-
-  input.onDeviceChange((d: Device) => menu.setDevice(d));
-  input.onGamepad((connected, name) => {
-    menu.setGamepadStatus(connected ? name : null);
-    if (connected) {
-      say('CONTROLLER CONNECTED', 'rgba(140,255,170,0.95)');
-      input.rumble(0.3, 0.3, 150);
-    } else {
-      say('CONTROLLER DISCONNECTED', 'rgba(255,190,80,0.95)');
-      pause();
-    }
-  });
-  // a pad that was connected before page load only shows up after a button press
-  for (const g of navigator.getGamepads?.() ?? []) if (g?.connected) menu.setGamepadStatus(g.id);
-
-  input.onKey('BracketLeft', () => res.pin(clamp(res.scale - 0.1, 0.25, 1)));
-  input.onKey('BracketRight', () => res.pin(clamp(res.scale + 0.1, 0.25, 1)));
-  input.onKey('Backslash', () => { res.auto = true; });
-
-  // ─── Discrete events (bus) ─────────────────────────────────────────────
-  events.on<CombatEvents['kill']>('combat:kill', ({ victim, killer }) => {
-    if (isPlayer(victim)) {
-      deaths++;
-      respawnIn = 3.5;
-      camera.shake(1.5);
-      input.rumble(1, 1, 600);
-      say('YOU WERE SHOT DOWN', 'rgba(255,90,70,0.95)');
-    } else if (killer && isPlayer(killer)) {
-      score++;
-      input.rumble(0.45, 0.6, 220);
-      say('HOSTILE DESTROYED  +1', 'rgba(255,200,90,0.95)');
-    }
-  });
-  events.on<CombatEvents['hit']>('combat:hit', ({ victim, damage, byPlayer }) => {
-    if (isPlayer(victim)) {
-      damageFlash = Math.min(1, damageFlash + damage / 25);
-      camera.shake(damage / 30);
-      input.rumble(clamp(0.25 + damage / 25, 0, 1), 0.5, damage > 20 ? 350 : 120);
-    } else if (byPlayer) {
-      input.rumble(0, 0.25, 40); // hit confirmation
-    }
-  });
-  events.on<CombatEvents['missileLaunched']>('missile:launched', ({ by, target }) => {
-    if (target && isPlayer(target)) say('MISSILE LAUNCH DETECTED', 'rgba(255,90,70,0.95)', 2);
-    if (isPlayer(by)) input.rumble(0.35, 0.25, 140);
-  });
-  events.on<{ mode: string }>('mode:changed', ({ mode }) => {
-    say(mode === 'jet' ? 'JET MODE' : 'VTOL HOVER MODE', 'rgba(150,230,255,0.95)', 1.5);
-    input.rumble(0.25, 0.1, 160);
-  });
-
-  function spawnWave() {
-    wave++;
-    const n = Math.min(2 + wave, 10);
-    const skill = clamp(0.25 + wave * 0.1, 0, 1);
-    pilots = [];
-    const a0 = Math.random() * Math.PI * 2;
-    for (let i = 0; i < n; i++) {
-      const a = a0 + (i / n) * 1.2;
-      const r = 2200 + rand(-200, 200);
-      const x = Math.cos(a) * r, z = Math.sin(a) * r;
-      const y = Math.max(terrainHeight(x, z), 0) + rand(180, 320);
-      const e = createAircraft(1, [x, y, z], Math.atan2(-x, -z), 'jet');
-      pilots.push(createPilot(e, skill));
-    }
-    say(`WAVE ${wave} — ${n} HOSTILES INBOUND`, 'rgba(255,200,90,0.95)', 3.5);
-  }
-
-  function respawn() {
-    player = createAircraft(0, SPAWN, rand(-Math.PI, Math.PI), 'hover');
-    player.invuln = 3;
-    lockTarget = null;
-    lockTimer = 0;
-    boostLatched = false;
-    camera.snap(player);
-    say('REARMED AT BASE', 'rgba(150,230,255,0.95)');
-  }
-
-  /** Hostile whose gun-lead point is closest to the aim line, within `cone` rad. */
-  function assistTarget(cone: number, range: number) {
-    const dir = aimDir(player);
-    let best: { craft: Aircraft; angle: number; lead: Vec3 } | null = null;
-    for (const p of pilots) {
-      const c = p.craft;
-      if (!c.alive) continue;
-      const d = dist(c.pos, player.pos);
-      if (d > range || d < 15) continue;
-      const lead = madd(c.pos, sub(c.vel, player.vel), d / (WEAPONS.gunSpeed + 1));
-      const to = norm(sub(lead, player.pos));
-      const angle = Math.acos(clamp(dot(dir, to), -1, 1));
-      if (angle < cone && (!best || angle < best.angle)) best = { craft: c, angle, lead };
-    }
-    return best;
-  }
-
-  // ─── Tick ──────────────────────────────────────────────────────────────
-  loop.tick.add((rawDt, elapsed) => {
-    resize();
-    res.update(rawDt);
-    renderer.renderScale = res.scale;
-
-    input.update(rawDt);
-    // a menu frame never also drives the game (Start/A would leak through)
-    const menuWasOpen = menu.open;
-    if (menu.open) {
-      menu.handle(input.menu());
-    }
-    const ctl = input.poll();
-    if (!paused && !menuWasOpen && ctl.pause) pause();
-    const dt = paused || menuWasOpen ? 0 : rawDt;
-    const pad = input.device === 'gamepad';
-    const assist = pad ? ASSIST[settings.aimAssist] : 0;
-    let boostActive = false;
-
-    if (!paused && !menuWasOpen) {
-      playTime += dt;
-      // ── waves ──
-      const alive = pilots.filter((p) => p.craft.alive).length;
-      if (alive === 0) {
-        waveTimer -= dt;
-        if (waveTimer <= 0) { spawnWave(); waveTimer = 5; }
-      }
-
-      // ── player controls ──
-      if (player.alive) {
-        if (ctl.toggleMode) {
-          setMode(player, player.mode === 'jet' ? 'hover' : 'jet');
-          boostLatched = false;
-          events.emit('mode:changed', { mode: player.mode });
-        }
-        const fi = emptyInput();
-        const target = assistTarget(0.14 + 0.08 * assist, 1100);
-        // reticle friction: slow the look/turn when a target is under the reticle
-        const friction = target && assist > 0 ? 1 - 0.45 * assist * (1 - target.angle / (0.14 + 0.08 * assist)) : 1;
-
-        if (player.mode === 'jet') {
-          // mouse = virtual stick that slowly recenters
-          stick[0] = clamp(stick[0] + ctl.mouseDX * MOUSE_RAD_PER_PX, -1, 1);
-          stick[1] = clamp(stick[1] - ctl.mouseDY * MOUSE_RAD_PER_PX, -1, 1);
-          const rc = damp(1.2, dt);
-          stick[0] -= stick[0] * rc;
-          stick[1] -= stick[1] * rc;
-          const fs = settings.flightSensitivity;
-          const inv = settings.invertFlight ? -1 : 1;
-          fi.turn = clamp(stick[0] + ctl.moveX * fs * friction, -1, 1);
-          fi.pitch = clamp(stick[1] + ctl.moveY * inv * fs * friction, -1, 1);
-          fi.rudder = clamp(ctl.keyStrafe + ctl.lookX, -1, 1);
-          fi.forward = clamp(ctl.keyForward + ctl.lookY, -1, 1);
-          if (settings.toggleBoost) {
-            if (ctl.boostPressed) boostLatched = !boostLatched;
-            if (player.boostFuel <= 0.02) boostLatched = false;
-            fi.boost = boostLatched;
-          } else fi.boost = ctl.boost;
-          fi.brake = ctl.brake;
-          if (ctl.rollLeft) startBarrelRoll(player, -1);
-          if (ctl.rollRight) startBarrelRoll(player, 1);
-          // gentle nose magnetism toward the target's lead point
-          if (target && assist > 0) {
-            const want = norm(sub(target.lead, player.pos));
-            const wh = Math.atan2(want[0], want[2]);
-            const wp = Math.asin(clamp(want[1], -1, 1));
-            const k = damp(0.9 * assist, dt) * (1 - target.angle / 0.3);
-            player.heading += wrapAngle(wh - player.heading) * Math.max(0, k);
-            player.pitch += (wp - player.pitch) * Math.max(0, k);
-          }
-        } else {
-          stick[0] = 0; stick[1] = 0;
-          const ls = settings.lookSensitivity;
-          const inv = settings.invertLook ? -1 : 1;
-          // mouse deltas are angles; stick values are rates (rad/s)
-          const mouseYaw = dt > 0 ? (ctl.mouseDX * MOUSE_RAD_PER_PX) / dt : 0;
-          const mousePitch = dt > 0 ? (-ctl.mouseDY * MOUSE_RAD_PER_PX) / dt : 0;
-          fi.yawRate = mouseYaw + ctl.lookX * 2.4 * ls * friction;
-          fi.pitchRate = mousePitch + ctl.lookY * 1.7 * ls * inv * friction;
-          fi.forward = clamp(ctl.keyForward + ctl.moveY, -1, 1);
-          fi.strafe = clamp(ctl.keyStrafe + ctl.moveX, -1, 1);
-          fi.lift = ctl.lift;
-          // magnetism: drag the reticle along with a moving target
-          if (target && assist > 0) {
-            const want = norm(sub(target.lead, player.pos));
-            const k = damp(2.2 * assist, dt) * (1 - target.angle / 0.22);
-            player.heading += wrapAngle(Math.atan2(want[0], want[2]) - player.heading) * Math.max(0, k);
-            player.pitch += (Math.asin(clamp(want[1], -1, 1)) - player.pitch) * Math.max(0, k);
-          }
-        }
-        boostActive = player.mode === 'jet' && fi.boost && player.boostFuel > 0.02;
-
-        const res = stepFlight(player, fi, dt);
-        if (res.crashed) combat.kill(player, null);
-
-        // boundary
-        const r = Math.hypot(player.pos[0], player.pos[2]);
-        if (r > TERRAIN.combatRadius + 500) combat.damage(player, 12 * dt, null);
-
-        // ── weapons ──
-        player.gunCooldown -= dt;
-        player.missileCooldown -= dt;
-        player.flareCooldown -= dt;
-        if (player.flareCooldown <= 0 && player.flares < 3) { player.flares++; player.flareCooldown = WEAPONS.flareReload; }
-        const autoFire = settings.autoFire && target !== null && target.angle < 0.06 && dist(target.craft.pos, player.pos) < 800;
-        if ((ctl.fire || autoFire) && player.gunCooldown <= 0) {
-          // aim assist bends the rounds toward the lead point when close to on-target
-          let dir: Vec3 | undefined;
-          const bendCone = 0.025 + 0.05 * assist;
-          if (target && target.angle < bendCone && (assist > 0 || autoFire)) dir = norm(sub(target.lead, player.pos));
-          combat.fireGuns(player, false, dir);
-          player.gunCooldown = 1 / WEAPONS.gunRate;
-          input.rumble(0, 0.12, 50);
-        }
-        const cand = findLockCandidate(player, pilots.map((p) => p.craft), WEAPONS.lockCone * (1 + 0.5 * assist));
-        if (cand && cand === lockTarget) {
-          const before = lockTimer;
-          lockTimer += dt;
-          if (before < WEAPONS.lockTime && lockTimer >= WEAPONS.lockTime) input.rumble(0.2, 0.3, 90);
-        } else { lockTarget = cand; lockTimer = 0; }
-        if (ctl.missile && player.missileCooldown <= 0) {
-          const locked = lockTarget && lockTimer >= WEAPONS.lockTime ? lockTarget : null;
-          combat.fireMissile(player, locked, false);
-          player.missileCooldown = WEAPONS.missileReload * 0.5;
-          player.missiles++;
-        }
-        if (ctl.flares && player.flares > 0) {
-          combat.dropFlares(player);
-          player.flares--;
-          if (player.flareCooldown <= 0) player.flareCooldown = WEAPONS.flareReload;
-          input.rumble(0.15, 0.3, 120);
-        }
-        if (boostActive) input.rumble(0.05, 0.15, 60);
-      } else {
-        respawnIn -= dt;
-        if (respawnIn <= 0) respawn();
-      }
-
-      // ── AI ──
-      for (const p of pilots) {
-        if (!p.craft.alive) continue;
-        const fi = updatePilot(p, player, combat, dt);
-        const res = stepFlight(p.craft, fi, dt);
-        if (res.crashed) combat.kill(p.craft, null);
-      }
-
-      // ── projectiles / explosions ──
-      combat.update(dt, [player, ...pilots.map((p) => p.craft)]);
-
-      for (const m of messages) m.ttl -= dt;
-      while (messages.length && messages[0].ttl <= 0) messages.shift();
-      damageFlash = Math.max(0, damageFlash - dt * 1.5);
-    }
-
-    const incoming = combat.projectiles.some((m) => m.kind === ProjKind.EnemyMissile && m.target === player);
-    if (incoming && !paused) {
-      missileWarnPulse -= dt;
-      if (missileWarnPulse <= 0) { missileWarnPulse = 0.45; input.rumble(0.2, 0, 80); }
-    }
-
-    if (player.alive) camera.update(player, Math.max(dt, paused ? 0 : 1e-4), boostActive ? 1 : 0);
-    else camera.update({ ...player, vel: [0, 0, 0] }, dt, 0);
-
-    // ─── Pack scene ──────────────────────────────────────────────────────
-    const s = renderer.scene;
-    s.craftCount = 0; s.projectileCount = 0; s.explosionCount = 0;
-    const packCraft = (a: Aircraft) => {
-      const b = a.basis;
-      pushCraft(s, a.pos, b.right, b.up, b.fwd, a.nacelle * Math.PI * 0.5, a.thrust,
-        Math.max(a.hitFlash * 0.6, a.invuln > 0 ? (Math.sin(elapsed * 20) > 0 ? 0.25 : 0) : 0), a.team);
-    };
-    if (player.alive) packCraft(player);
-    for (const p of pilots) if (p.craft.alive) packCraft(p.craft);
-    for (const pr of combat.projectiles) {
-      const speed = Math.hypot(pr.vel[0], pr.vel[1], pr.vel[2]);
-      const dir = speed > 0 ? ([pr.vel[0] / speed, pr.vel[1] / speed, pr.vel[2] / speed] as Vec3) : [0, 1, 0] as Vec3;
-      const isMissile = pr.kind === ProjKind.PlayerMissile || pr.kind === ProjKind.EnemyMissile;
-      const length = pr.kind === ProjKind.Flare ? 0 : isMissile ? 2.5 : Math.min(18, speed * 0.025);
-      pushProjectile(s, pr.pos, dir, length, pr.kind);
-    }
-    for (const e of combat.explosions) {
-      const grow = 0.35 + 0.65 * Math.sqrt(Math.min(e.age * 3, 1));
-      pushExplosion(s, e.pos, e.radius * grow, e.age, e.seed);
-    }
-
-    lastElapsed = elapsed;
-    // headless (puppeteer) can't present to the canvas; frames are pulled via __webhawk.capture()
-    if (!headless) renderer.render(elapsed, camera.state, SUN, { damage: damageFlash, boost: boostActive ? 1 : 0 });
-
-    // ─── HUD ─────────────────────────────────────────────────────────────
-    let hint = '';
-    if (started && playTime < 40 && player.alive) {
-      hint = pad
-        ? (player.mode === 'hover'
-          ? 'Ⓨ jet mode · LS move · RS aim · Ⓐ/Ⓑ up/down · RT fire · RB missile · LB flares'
-          : 'Ⓨ hover · LS fly · RS throttle/rudder · Ⓐ afterburner · Ⓧ roll · LT brake')
-        : (player.mode === 'hover'
-          ? 'F jet mode · WASD move · Space/Ctrl up/down · LMB fire · RMB missile · X flares'
-          : 'F hover · mouse fly · W/S throttle · Shift afterburner · Q/E roll');
-    }
-    drawHud(hud, hudCanvas.width, hudCanvas.height, {
-      player,
-      enemies: pilots.map((p) => p.craft),
-      projectiles: combat.projectiles,
-      cam: camera.state,
-      lockTarget,
-      lockProgress: clamp(lockTimer / WEAPONS.lockTime, 0, 1),
-      stick,
-      showStick: player.mode === 'jet' && !pad,
-      score, deaths, wave, respawnIn,
-      messages,
-      fps: res.fps,
-      renderScale: renderer.renderScale,
-      renderSize: renderer.renderSize,
-      incomingMissile: incoming,
-      outOfBounds: Math.hypot(player.pos[0], player.pos[2]) > TERRAIN.combatRadius,
-      device: input.device,
-      hint,
-    }, elapsed);
-  });
-
-  // debug handle
-  exposeDebug('__webhawk', {
-    get player() { return player; }, get pilots() { return pilots; }, renderer, combat, settings, menu,
-    unpause: () => hooks.resume(false),
-    aimDir: () => aimDir(player), dirFromAngles, FLIGHT,
-    /** Render offscreen and composite the HUD; returns a PNG data URL. */
-    async capture() {
-      return pixelsToDataURL(await renderer.capture(lastElapsed, camera.state, SUN), [hudCanvas]);
-    },
-  });
-
-  loop.start();
+const res = createDynamicResolution({ scale: 1, min: 0.55, max: 1 }), pinned = scaleFromQuery(0.2, 1, 1); if (pinned !== null || isHeadless()) res.pin(pinned ?? 1);
+let size = '';
+function fit() {
+  const k = Math.min(devicePixelRatio, 1.5) * (Math.round(res.scale * 20) / 20), s = `${innerWidth} ${innerHeight} ${k}`; if (s === size) return; size = s;
+  renderer.setPixelRatio(k); renderer.setSize(innerWidth, innerHeight, false); composer.setPixelRatio(k); composer.setSize(innerWidth, innerHeight); chase.cam.aspect = innerWidth / innerHeight; chase.cam.updateProjectionMatrix(); U.res.value.set(innerWidth * k, innerHeight * k);
 }
 
-main().catch((e) => console.error(e));
+// ── things in the sky and their models ──
+const foes = new Map<number, { o: T.Group; f: Foe }>(), relics = new Map<number, T.Group>();
+const rings = game.rings.map((r) => { const o = ringModel(r.r); o.position.set(...r.p); o.quaternion.setFromUnitVectors(new T.Vector3(0, 0, 1), new T.Vector3(...r.n)); world.scene.add(o); return o; });
+const COLOR = { shade: ['#ff5fae', '#4a2f86'], lancer: ['#ffb03a', '#8d2342'], galleon: ['#ffb347', '#6b3f4f'], wyrm: ['#6ff7d0', '#2f5f86'] } as const;
+function dispose(o: T.Object3D) { o.traverse((k) => { const m = k as T.Mesh; if (m.material && !Array.isArray(m.material)) m.material.dispose(); }); }
+function sync(t: number, dt: number) {
+  for (const f of game.foes) { let e = foes.get(f.id); if (!e) { e = { o: foeModel(f.kind), f }; foes.set(f.id, e); world.scene.add(e.o); } poseFoe(e.o, f, t); if (dt) fx.smoke(f.p, f.hp < f.most * 0.45 ? 0.35 : 0); }
+  for (const [id, e] of foes) if (!e.f.alive || !game.foes.includes(e.f)) { world.scene.remove(e.o); dropFoe(e.o); foes.delete(id); }
+  for (const r of game.relics) { let o = relics.get(r.id); if (!o) { o = relicModel(r.power); relics.set(r.id, o); world.scene.add(o); } o.position.set(...r.p); poseRelic(o, t, r.age, r.life); }
+  for (const [id, o] of relics) if (!game.relics.some((r) => r.id === id)) { world.scene.remove(o); (o.userData.tex as T.Texture).dispose(); dispose(o); relics.delete(id); }
+  game.rings.forEach((r, i) => { const k = lerp(rings[i].userData.k ?? 1, r.rest > 0 ? 0.0 : 1, 1 - Math.exp(-5 * dt)); rings[i].userData.k = k; rings[i].visible = k > 0.02; rings[i].scale.setScalar(k); rings[i].rotateZ(dt * 0.4); });
+}
+
+// ── what just happened ──
+let flash = 0, red = 0, hold = 0;
+const rumble = (a: number, b: number, ms: number) => input.raw.rumble(a, b, ms), look = () => (game.on.ember ? 'ember' : game.on.storm ? 'storm' : 'bolt');
+function tell() {
+  for (const e of game.happened.splice(0)) switch (e.t) {
+    case 'shot': sound.shot(look()); fx.muzzle(e.p); rumble(0, 0.1, 40); break;
+    case 'feather': sound.feather(); rumble(0.3, 0.3, 130); break;
+    case 'orb': sound.orb(e.p); fx.flare(e.p, '#ff4fa3', 7); break;
+    case 'seeker': sound.seeker(); rumble(0.5, 0.2, 260); break;
+    case 'hit': fx.hit(e.p, COLOR[e.foe.kind][0]); sound.hit(FOES[e.foe.kind].hp > 100); rumble(0, 0.22, 40); break;
+    case 'burst': fx.burst(e.p); sound.burst(e.p); break;
+    case 'zap': fx.zap(e.a, e.b); sound.zap(); break;
+    case 'kill': {
+      const big = e.foe.kind === 'galleon' || e.foe.kind === 'wyrm', [a, b] = COLOR[e.foe.kind]; fx.kill(e.p, a, b, big ? 2.4 : 1);
+      if (e.foe.kind === 'wyrm') e.foe.trail.forEach((p, i) => i % 2 || fx.kill(p, a, b, 1)); if (e.foe.kind === 'galleon') for (const k of [-24, 22]) fx.kill(madd(e.p, e.foe.dir, k), a, b, 1.5);
+      sound.kill(e.foe.kind, e.combo, e.p); rumble(big ? 1 : 0.5, 0.7, big ? 700 : 220); chase.shake(big ? 0.9 : 0.35 * clamp01(1.2 - dist(e.p, game.hawk.p) / 400)); if (big) { hold = 0.09; say(`${FOES[e.foe.kind].name} down`, e.foe.kind === 'wyrm' ? 'You gain a life' : '', 2.4, 'small'); } break;
+    }
+    case 'ouch': flash = 1; if (!e.ward) red = Math.min(1, red + e.amount / 20); sound.ouch(e.ward, e.amount); chase.shake(0.25 + e.amount / 28); rumble(clamp(0.3 + e.amount / 25, 0, 1), 0.5, 180); break;
+    case 'down': fx.kill(game.hawk.p, '#ffc93f', '#1f8f9e', 1.6); sound.down(); chase.shake(1.3); rumble(1, 1, 650); break;
+    case 'back': fx.clear(); chase.snap(); say('Back in the air', '', 1.6, 'small'); break;
+    case 'locked': sound.locked(); rumble(0, 0.2, 50); break;
+    case 'shaken': sound.shaken(); say('Shaken off', '', 1, 'small'); break;
+    case 'relicOut': break;
+    case 'relic': { const P = POWERS[e.power]; fx.taken(e.p, P.color); sound.relic(); rumble(0.2, 0.5, 160); say(P.name, P.blurb, 1.8, 'small'); break; }
+    case 'ring': fx.taken(e.p, '#54efb0'); sound.ring(e.row); rumble(0, 0.4, 90); break;
+    case 'ringAll': say('All six rings', 'A relic is waiting ahead', 1.8, 'small'); break;
+    case 'nova': fx.nova(e.p); sound.nova(); chase.shake(1); rumble(1, 1, 600); break;
+    case 'wave': say(e.boss ? 'Storm Wyrm' : `Wave ${e.n}`, e.boss ? 'Aim for anywhere along its back' : e.galleon ? 'A galleon sails with them' : e.n === 1 ? 'Shades, straight ahead' : e.n === 2 ? 'Lancers have joined them' : '', 2.8); sound.wave(e.boss); break;
+    case 'clear': say('Sky is clear', '', 1.8, 'small'); sound.clear(); break;
+    case 'over': S.best = Math.max(S.best, game.score); S.bestWave = Math.max(S.bestWave, game.wave); store.save(); setTimeout(over, 1800); break;
+  }
+}
+
+// ── screens ──
+let flying = false, t = 0, lookBack = false;
+const lock = () => { if (!input.pad) { const r = canvas.requestPointerLock() as unknown as Promise<void> | undefined; r?.catch?.(() => {}); } };
+const mode = (v: boolean) => { flying = v; document.body.classList.toggle('flying', v); document.getElementById('hud')!.classList.toggle('show', v); if (v) { menu.close(); input.raw.flush(); lock(); } else if (document.pointerLockElement) document.exitPointerLock(); };
+const start = () => { game.restart(); fx.clear(); chase.snap(); mode(true); say('Take wing', input.pad ? 'RT gas, RB boost, A fire' : 'W gas, Shift boost, Space or click to fire', 3.4); };
+const best = () => (S.best ? `Best flight: ${S.best.toLocaleString('en-US')}, wave ${S.bestWave}` : '');
+const title = () => { mode(false); menu.title([['Fly', start], ['Relics', () => menu.relics(title)], ['Controls', () => menu.controls(title)], ['Settings', () => settings(title)]], best()); };
+const pause = () => { mode(false); const back = () => mode(true); menu.pause([['Fly on', back], ['Relics', () => menu.relics(pause)], ['Controls', () => menu.controls(pause)], ['Settings', () => settings(pause)], ['Start over', start], ['Leave', title]], back); };
+const over = () => { if (!game.over) return; mode(false); menu.over([[game.score.toLocaleString('en-US'), S.best === game.score ? 'points, your best yet' : 'points'], [String(game.wave), 'waves'], [String(game.kills), 'foes']], [['Fly again', start], ['Title', title]]); };
+function settings(back: () => void) {
+  const flip = (label: string, k: 'diveUp' | 'autoFire' | 'vibration'): Choice => ({ label, options: ['Off', 'On'], at: +S[k], set: (i) => { S[k] = !!i; apply(); } }), ten = Array.from({ length: 11 }, (_, i) => (i ? String(i) : 'Off'));
+  menu.settings([
+    { label: 'Foes', options: ['Gentle', 'Fair', 'Fierce'], at: S.fierce, set: (i) => { S.fierce = i as 0; apply(); } },
+    flip('Push up to dive', 'diveUp'),
+    { label: 'Stick strength', options: ten.slice(1), at: S.stick - 1, set: (i) => { S.stick = i + 1; apply(); } },
+    { label: 'Aim help', options: ['Off', 'Low', 'High'], at: S.aimAssist, set: (i) => { S.aimAssist = i as 0; apply(); } },
+    flip('Fire by itself when lined up', 'autoFire'), flip('Rumble', 'vibration'),
+    { label: 'Music', options: ten, at: S.music, set: (i) => { S.music = i; apply(); } }, { label: 'Sounds', options: ten, at: S.sfx, set: (i) => { S.sfx = i; apply(); } },
+  ], back);
+}
+function apply() { game.fierce = S.fierce; game.assist = S.aimAssist; input.raw.vibration = S.vibration; sound.volume('music', S.music); sound.volume('sfx', S.sfx); store.save(); }
+apply(); menu.onClick((k) => sound[k]());
+for (const e of ['pointerdown', 'keydown']) addEventListener(e, () => sound.unlock());
+input.raw.onDeviceChange(() => { if (input.pad) sound.unlock(); });
+input.raw.onGamepad((on) => { if (!on && flying) pause(); });
+let locked = false; document.addEventListener('pointerlockchange', () => { const v = !!document.pointerLockElement; if (locked && !v && flying) pause(); locked = v; });
+canvas.addEventListener('click', () => { if (flying && !document.pointerLockElement) lock(); });
+document.addEventListener('visibilitychange', () => { sound.sleep(document.hidden); if (document.hidden && flying) pause(); });
+
+// ── the loop ──
+const STEP = 1 / 120; let left = 0, last = 0, wasBoost = false, auto: ((g: Game) => ReturnType<typeof noInput>) | null = null; const tips: [T.Vector3, T.Vector3] = [new T.Vector3(), new T.Vector3()];
+function frame(ms: number, fixed?: number) {
+  const dt = fixed ?? Math.min(0.05, (ms - last) / 1000 || 0); last = ms; res.update(dt); fit(); t += dt; input.raw.update(dt); if (input.pad) sound.unlock();
+  if (menu.open) { const d = input.raw.nav(); if (d) menu.nav(d); if (input.raw.buttonPressed(0) || input.raw.take('Enter', 'Space')) menu.press(); else if (input.raw.buttonPressed(1) || input.raw.buttonPressed(9) || input.raw.take('Escape', 'Backspace')) menu.back(); input.raw.clearPresses(); input.raw.takeMouseDelta(); }
+  const h0 = game.hawk; let moved = 0;
+  if (flying) {
+    const c = input.poll(dt, { invert: S.diveUp, stick: S.stick }); if (auto) c.fly = auto(game); lookBack = c.lookBack;
+    if (S.autoFire && !c.fly.fire && game.aim(0.05) !== h0.basis.fwd) c.fly.fire = true;
+    if ((c.fly.roll || c.fly.flip) && !dodging(h0) && h0.alive) sound.roll();
+    if ((hold -= dt) <= 0) for (left += dt; left >= STEP; left -= STEP) { game.step(c.fly, STEP); moved += STEP; c.fly.seek = c.fly.nova = false; c.fly.roll = 0; c.fly.flip = false; }
+    if (c.pause && !game.over) pause();
+  }
+  tell(); const h = game.hawk; flash = Math.max(0, flash - dt * 6); red = Math.max(0, red - dt * 1.6);
+  if (h.boosting && !wasBoost && h.alive && flying) { sound.boost(); chase.shake(0.25); rumble(0.4, 0.4, 160); } wasBoost = h.boosting;
+  if (flying) { if (game.chased) sound.warn(true); else if (game.threat > 0.12) sound.warn(false); }
+  const away = !flying && document.getElementById('title')!.classList.contains('show'), demo = away || (menu.open && !game.time);
+  if (demo) chase.title(t, dt); else chase.tick(h, lookBack, moved, t);
+  hawk.root.visible = h.alive && !demo; if (hawk.root.visible) { hawk.pose(h, t, flash * 0.6 + (h.safe > 0 && Math.sin(t * 22) > 0.3 ? 0.35 : 0)); hawk.root.updateMatrixWorld(true); hawk.tips(tips); }
+  fx.tips.forEach((r, i) => { r.mesh.visible = hawk.root.visible; if (moved && h.alive) r.tick(tips[i].toArray() as Vec3, clamp01((h.boosting ? 0.75 : 0) + Math.abs(h.turn) * clamp01(h.speed / 120) * 0.5 + (h.speed - 110) / 300)); });
+  sync(t, moved); fx.tick(flying ? moved : menu.open && !demo ? 0 : dt, demo ? [] : game.shots, look());
+  for (const e of foes.values()) e.o.visible = !demo; for (const o of relics.values()) o.visible = !demo;
+  world.tick(t, chase.cam.position, demo ? [0, 330, 0] : h.p, h.v, flying && h.alive ? clamp01((len(h.v) - 120) / 150) : 0);
+  const fight = Math.min(1, game.foes.filter((f) => dist(f.p, h.p) < 900).length * 0.4); sound.fly(h.p, h.speed, h.boosting, flying && h.alive, fight);
+  document.getElementById('hurt')!.style.opacity = String(red * 0.8); if (flying) hud(game, chase.cam, dt, t, input.pad, input.mouse); document.getElementById('marks')!.style.visibility = flying ? '' : 'hidden';
+  composer.render(dt);
+}
+title(); fit(); renderer.compile(world.scene, chase.cam);
+document.fonts.load('700 40px "Grenze Gotisch Variable"').finally(() => { frame(performance.now()); document.body.classList.remove('loading'); if (!isHeadless()) renderer.setAnimationLoop((ms) => frame(ms)); });
+
+exposeDebug('__webhawk', {
+  game, world, chase, fx, renderer, composer, hawk, res, S, start, title, pause, menu, noInput,
+  /** Run n frames of 1/60 s, for tests and pictures. */
+  run(n: number) { for (let i = 0; i < n; i++) frame((last || 0) + 1000 / 60, 1 / 60); },
+  drive(f: typeof auto) { auto = f; },
+});

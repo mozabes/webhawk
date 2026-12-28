@@ -1,45 +1,17 @@
 import { createSettings } from 'ygg-engine/settings';
 
-// Player options, persisted per browser. Everything here is editable from the
-// pause menu with a gamepad alone.
-
+/** Player options, kept in the browser. Every one can be changed with a gamepad alone. */
 export interface Settings {
-  /** Jet mode: push stick up = nose down (airplane style). */
-  invertFlight: boolean;
-  /** Hover mode: push right stick up = look down. */
-  invertLook: boolean;
-  /** Right-stick look speed multiplier. */
-  lookSensitivity: number;
-  /** Jet stick responsiveness multiplier. */
-  flightSensitivity: number;
-  /** 0 off, 1 low, 2 high. Gamepad only. */
+  /** On: push the stick up to dive and pull back to climb, like a real plane. */
+  diveUp: boolean;
+  /** 0 Gentle, 1 Fair, 2 Fierce. */
+  fierce: 0 | 1 | 2;
+  /** 0 off, 1 low, 2 high. Straightens near misses; never moves your nose. */
   aimAssist: 0 | 1 | 2;
-  vibration: boolean;
-  /** Afterburner (jet) as a toggle instead of hold. */
-  toggleBoost: boolean;
-  /** Cannons keep firing without holding the trigger while a target is under the reticle. */
-  autoFire: boolean;
+  /** Stick strength, 1..10; 5 is normal. */
+  stick: number;
+  autoFire: boolean; vibration: boolean; music: number; sfx: number; best: number; bestWave: number;
 }
-
-export const DEFAULT_SETTINGS: Settings = {
-  invertFlight: false,
-  invertLook: false,
-  lookSensitivity: 1,
-  flightSensitivity: 1,
-  aimAssist: 1,
-  vibration: true,
-  toggleBoost: false,
-  autoFire: false,
-};
-
-const store = createSettings<Settings>('ygg-webhawk-settings-v1', DEFAULT_SETTINGS);
-
-/** The live settings object (shared by every caller). */
-export function loadSettings(): Settings {
-  return store.value;
-}
-
-/** Persist the live settings object. */
-export function saveSettings(_s?: Settings) {
-  store.save();
-}
+export const store = createSettings<Settings>('ygg-webhawk-settings-v1', {
+  diveUp: true, fierce: 1, aimAssist: 1, stick: 5, autoFire: false, vibration: true, music: 6, sfx: 7, best: 0, bestWave: 0,
+});

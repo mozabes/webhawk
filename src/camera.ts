@@ -1,89 +1,34 @@
-// Third-person chase camera. Jet: trails the flight path and leans a little
-// with the bank. Hover: over-the-shoulder, orbits with the aim pitch.
+// The camera behind the hawk. It lags a little, so you see the hawk turn before the world does.
+import * as T from 'three';
+import { FLIP, type Hawk } from './hawk.js';
+import { groundBelow } from './isles.js';
+import { type Vec3, basisFromDir, damp, dirFromAngles, lerp, lerp3, madd, norm } from './math.js';
 
-import type { Aircraft } from './aircraft.js';
-import {
-  type Vec3, WORLD_UP, add, cross, damp, dirFromAngles, lerp, lerp3, madd, norm, rand, sub, v3,
-} from './math.js';
-import { TERRAIN, terrainHeight } from './terrain.js';
-import type { CameraState } from './renderer.js';
-
-export interface ChaseCamera {
-  state: CameraState;
-  update(a: Aircraft, dt: number, boost: number): void;
-  shake(amount: number): void;
-  snap(a: Aircraft): void;
-}
-
-const BASE_FOV = (72 * Math.PI) / 180;
-
-export function createChaseCamera(): ChaseCamera {
-  const state: CameraState = {
-    pos: v3(0, 50, -30), right: v3(1, 0, 0), up: v3(0, 1, 0), fwd: v3(0, 0, 1),
-    tanHalfFov: Math.tan(BASE_FOV / 2),
-  };
-  let up: Vec3 = [0, 1, 0];
-  let shakeAmt = 0;
-  let fov = BASE_FOV;
-  let look: Vec3 = v3();
-
-  function desired(a: Aircraft): { pos: Vec3; look: Vec3 } {
-    const aim = dirFromAngles(a.heading, a.pitch);
-    const hoverW = a.nacelle; // blend between rigs during the transition
-    const jetPos = madd(madd(a.pos, aim, -19), WORLD_UP, 5);
-    const jetLook = madd(a.pos, aim, 60);
-    const hoverPos = madd(madd(madd(a.pos, aim, -19), WORLD_UP, 4.5), a.basis.right, 2.5);
-    const hoverLook = madd(madd(a.pos, aim, 80), WORLD_UP, 2);
-    return { pos: lerp3(jetPos, hoverPos, hoverW), look: lerp3(jetLook, hoverLook, hoverW) };
+export class Chase {
+  readonly cam = new T.PerspectiveCamera(66, 1, 0.8, 7000);
+  private dir: Vec3 = [0, 0, -1]; private p: Vec3 = [0, 0, 0]; private up: Vec3 = [0, 1, 0]; private lift: Vec3 = [0, 0, 0]; private back = 22; private jolt = 0; private fresh = true;
+  shake(k: number) { this.jolt = Math.min(1.4, this.jolt + k); }
+  snap() { this.fresh = true; }
+  tick(h: Hawk, lookBack: boolean, dt: number, t: number) {
+    const k = this.fresh ? 1 : damp(7.5, dt);
+    // through a flip it holds steady and drops back, so you watch the hawk go over
+    const ahead = dirFromAngles(h.heading, h.pitch), s = h.flip > 0 ? 1 - h.flip / FLIP : 0, rise = Math.sin(s * Math.PI);
+    this.dir = norm(lerp3(this.dir, ahead, k)); this.fresh = false;
+    this.lift = lerp3(this.lift, madd([0, 0, 0], basisFromDir(ahead, 0).up, -13 * rise * rise), damp(12, dt));
+    this.back = lerp(this.back, (h.boosting ? 27 : 19.5 + h.speed * 0.022) + rise * 14, damp(3, dt));
+    const d = this.dir, see: Vec3 = lookBack ? [-d[0], -d[1], -d[2]] : d, up = basisFromDir(see, 0).up, at = madd(h.p, this.lift, 1);
+    this.p = madd(madd(at, see, -this.back), up, 6.4);
+    const g = groundBelow(this.p[0], this.p[1], this.p[2]) + 3; if (this.p[1] < g && this.p[1] > g - 40) this.p[1] = g;
+    this.up = norm(lerp3(this.up, norm(madd([0, 1, 0], h.basis.right, -h.turn * 0.2 * (lookBack ? 0 : 1))), damp(5, dt)));
+    this.jolt = Math.max(0, this.jolt - dt * 2.4); const j = this.jolt * this.jolt * 1.6, c = this.cam;
+    c.position.set(this.p[0] + Math.sin(t * 71) * j, this.p[1] + Math.sin(t * 83 + 1) * j, this.p[2] + Math.sin(t * 67 + 2) * j); c.up.set(...this.up);
+    c.lookAt(...madd(madd(at, see, 60), up, 5.2));
+    const fov = 64 + (h.boosting ? 17 : 0) + h.speed * 0.03; c.fov = lerp(c.fov, fov, damp(3.5, dt)); c.updateProjectionMatrix(); c.updateMatrixWorld();
   }
-
-  return {
-    state,
-    snap(a) {
-      const d = desired(a);
-      state.pos = d.pos;
-      look = d.look;
-    },
-    shake(amount) { shakeAmt = Math.min(1.5, shakeAmt + amount); },
-    update(a, dt, boost) {
-      const d = desired(a);
-      state.pos = lerp3(state.pos, d.pos, damp(a.mode === 'jet' ? 9 : 12, dt));
-      look = lerp3(look, d.look, damp(14, dt));
-
-      // keep the camera above ground and water
-      const g = Math.max(terrainHeight(state.pos[0], state.pos[2]), TERRAIN.waterLevel) + 2.5;
-      if (state.pos[1] < g) state.pos[1] = g;
-
-      let shakeOff: Vec3 = v3();
-      if (shakeAmt > 0) {
-        shakeOff = [rand(-1, 1) * shakeAmt, rand(-1, 1) * shakeAmt, rand(-1, 1) * shakeAmt];
-        shakeAmt = Math.max(0, shakeAmt - dt * 2.5);
-      }
-
-      const fwd = norm(sub(look, add(state.pos, shakeOff)));
-      const wantUp = a.mode === 'jet' ? norm(lerp3(WORLD_UP, a.basis.up, 0.22)) : WORLD_UP;
-      up = norm(lerp3(up, wantUp, damp(6, dt)));
-      const right = norm(cross(up, fwd));
-      state.fwd = fwd;
-      state.right = right;
-      state.up = cross(fwd, right);
-      state.pos = add(state.pos, scaleShake(shakeOff, 0.3));
-
-      const wantFov = BASE_FOV + boost * 0.18;
-      fov = lerp(fov, wantFov, damp(4, dt));
-      state.tanHalfFov = Math.tan(fov / 2);
-    },
-  };
-}
-
-const scaleShake = (v: Vec3, s: number): Vec3 => [v[0] * s, v[1] * s, v[2] * s];
-
-/** World point → normalized screen coords (-1..1, y up) or null if behind. */
-export function project(cam: CameraState, aspect: number, p: Vec3): [number, number, number] | null {
-  const v = sub(p, cam.pos);
-  const z = v[0] * cam.fwd[0] + v[1] * cam.fwd[1] + v[2] * cam.fwd[2];
-  if (z <= 0.1) return null;
-  const x = (v[0] * cam.right[0] + v[1] * cam.right[1] + v[2] * cam.right[2]) / (z * cam.tanHalfFov * aspect);
-  const y = (v[0] * cam.up[0] + v[1] * cam.up[1] + v[2] * cam.up[2]) / (z * cam.tanHalfFov);
-  return [x, y, z];
+  /** The slow flight round the world tree behind the title. */
+  title(t: number, dt: number) {
+    const a = t * 0.045 + 2.2, c = this.cam, r = 560 + Math.sin(t * 0.07) * 60; c.position.set(Math.sin(a) * r, 400 + Math.sin(t * 0.11) * 60, -Math.cos(a) * r); c.up.set(0, 1, 0);
+    // look past the tree, so it stands right of the lettering
+    const s = 170; c.lookAt(Math.cos(a) * s, 400, Math.sin(a) * s); c.fov = lerp(c.fov, 58, damp(4, dt)); c.updateProjectionMatrix(); c.updateMatrixWorld(); this.fresh = true;
+  }
 }

@@ -8,7 +8,7 @@ This is a personal project I build for myself. It scratches my own itches, follo
 
 Absolutely feel free to open an issue. I might fix it. I might read it and think "hm, interesting" and then close the tab. I might not see it for six months. There is no SLA. There is no support contract. There is only me, a cup of coffee, and whatever I feel like working on that evening.
 
-That said, a good bug report with a clear reproduction is genuinely appreciated and dramatically increases the odds that something actually happens. Say which browser, GPU and OS you were on; with WebGPU that is often the whole story. Include the controller you were using. It is a rough draft, so "this feels bad" counts if you can say why.
+That said, a good bug report with a clear reproduction is genuinely appreciated and dramatically increases the odds that something actually happens. Say which browser, GPU and OS you were on; with WebGL that is often the whole story. Include the controller you were using. It is a rough draft, so "this feels bad" counts if you can say why.
 
 ## Pull Requests
 
@@ -25,9 +25,9 @@ To maximize your chances of success:
 
 1. **Open an issue first** for anything non-trivial. A quick "hey, I want to add X" saves everyone time.
 2. **Keep it focused.** One thing per PR. A PR that fixes a bug AND reworks the flight model AND adds a new feature is a PR that sits open forever.
-3. **Match the existing style.** TypeScript, npm, and the world is raymarched in WGSL. No rasterized meshes.
+3. **Match the existing style.** TypeScript, npm, and three.js. Models are built in code, in flat stepped light with ink lines.
 4. **Check the engine first.** Anything a second game would also need belongs in [ygg-engine](https://github.com/mozabes/ygg-engine), not here. Games use its built `dist/`, so run `npm run build` there after changing it.
-5. **Keep the terrain twins in sync.** `src/shaders/scene.wgsl` draws it; `src/terrain.ts` is what you crash into.
+5. **Keep the game and the drawing apart.** `src/game.ts` and what it imports must run without a browser, so `npm test` can play it. The isles you see and the isles you hit come from the same functions in `src/isles.ts`.
 6. **Gamepad first.** Everything, menus included, has to work from the pad.
 7. **Run the checks.**
 
