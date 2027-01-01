@@ -7,6 +7,10 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-6 -6 60 60'%3E%3Crect x='-6' y='-6' width='60' height='60' rx='13' fill='%233a3f9a'/%3E%3Cpath d='M24 5 28 15 46 20 40 26 30 26 28 34 33 42 24 39 15 42 20 34 18 26 8 26 2 20 20 15Z' fill='%23ffc93f'/%3E%3C/svg%3E" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <meta name="apple-mobile-web-app-title" content="Webhawk" />
+  <!-- Opened from a phone's home screen, it runs as an app: no address bar. -->
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#3a3f9a" />
   <!-- nothing shows until the first real frame is drawn; main.ts takes the class off -->
   <style>html { background: #3a3f9a; } .loading > * { visibility: hidden; }</style>
 </head>
